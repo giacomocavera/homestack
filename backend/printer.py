@@ -8,6 +8,7 @@ from sqlalchemy.orm import Session
 import crud
 from fastapi import HTTPException
 
+
 def get_scalable_font(size: int, bold: bool = False):
     font_candidates = [
         "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf" if bold else "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
@@ -21,6 +22,23 @@ def get_scalable_font(size: int, bold: bool = False):
         except (IOError, OSError):
             continue
     return ImageFont.load_default()
+
+
+def truncate_to_width(text: str, font: ImageFont.ImageFont, max_width: int) -> str:
+    if not text:
+        return ""
+    bbox = font.getbbox(text)
+    if (bbox[2] - bbox[0]) <= max_width:
+        return text
+    trimmed = text
+    while len(trimmed) > 1:
+        trimmed = trimmed[:-1]
+        test = trimmed.rstrip() + "…"
+        bbox = font.getbbox(test)
+        if (bbox[2] - bbox[0]) <= max_width:
+            return test
+    return text[:1]
+
 
 def wrap_text_to_lines(text: str, font: ImageFont.ImageFont, max_width: int, max_lines: int = 2) -> list[str]:
     words = text.split()
@@ -45,11 +63,19 @@ def wrap_text_to_lines(text: str, font: ImageFont.ImageFont, max_width: int, max
                 break
 
     if current_line and len(lines) < max_lines:
-        lines.append(current_line)
+        lines.append(truncate_to_width(current_line, font, max_width))
 
     return lines
 
-def generate_label_image(entity_name: str, qr_data: str, subtitle: str = "", width_mm: int = 40, height_mm: int = 15) -> Image.Image:
+
+def generate_label_image(
+    entity_name: str,
+    qr_data: str,
+    subtitle: str = "",
+    extra_line: str = "",
+    width_mm: int = 40,
+    height_mm: int = 15
+) -> Image.Image:
 
     DPI_DOTS_PER_MM = 8
     width_px = ((int(width_mm * DPI_DOTS_PER_MM) + 7) // 8) * 8
@@ -75,22 +101,30 @@ def generate_label_image(entity_name: str, qr_data: str, subtitle: str = "", wid
     label_img.paste(qr_img, (left_margin, qr_y))
 
     text_x = left_margin + qr_side + int(width_px * 0.03)
-    max_text_width = width_px - text_x - int(width_px * 0.03)
+    max_text_width = max(40, width_px - text_x - int(width_px * 0.03))
 
-    font_title_size = max(10, int(height_px * 0.22))
-    font_sub_size = max(8, int(height_px * 0.16))
+    has_extra = bool(extra_line and height_px >= 96)
+    font_title_size = max(10, int(height_px * (0.20 if has_extra else 0.22)))
+    font_sub_size = max(8, int(height_px * (0.14 if has_extra else 0.16)))
 
     font_title = get_scalable_font(font_title_size, bold=True)
     font_sub = get_scalable_font(font_sub_size, bold=False)
+    font_extra = get_scalable_font(font_sub_size, bold=True)
 
-    name_lines = wrap_text_to_lines(entity_name, font_title, max_text_width, max_lines=2)
-    sub_line = subtitle if subtitle else qr_data
+    max_title_lines = 1 if has_extra else 2
+    name_lines = wrap_text_to_lines(entity_name, font_title, max_text_width, max_lines=max_title_lines)
+
+    sub_line = truncate_to_width(subtitle if subtitle else qr_data, font_sub, max_text_width)
+    extra_text = truncate_to_width(extra_line, font_extra, max_text_width) if has_extra else ""
 
     line_height_title = int(font_title_size * 1.2)
-    line_height_sub = int(font_sub_size * 1.2)
+    line_height_sub = int(font_sub_size * 1.25)
     spacing = 2
 
     total_text_height = (len(name_lines) * line_height_title) + line_height_sub + spacing
+    if has_extra:
+        total_text_height += line_height_sub + spacing
+
     start_y = max(2, (height_px - total_text_height) // 2)
 
     current_y = start_y
@@ -99,9 +133,14 @@ def generate_label_image(entity_name: str, qr_data: str, subtitle: str = "", wid
         current_y += line_height_title
 
     current_y += spacing
-    draw.text((text_x, current_y), sub_line[:24], fill="black", font=font_sub)
+    draw.text((text_x, current_y), sub_line, fill="black", font=font_sub)
+
+    if has_extra:
+        current_y += line_height_sub + spacing
+        draw.text((text_x, current_y), extra_text, fill="black", font=font_extra)
 
     return label_img.convert('1')
+
 
 def image_to_raster_bytes(img: Image.Image) -> tuple[bytearray, int, int, int]:
     width = img.width
@@ -123,6 +162,7 @@ def image_to_raster_bytes(img: Image.Image) -> tuple[bytearray, int, int, int]:
                 bit_count = 0
     return raster, width, height, bytes_per_row
 
+
 def encode_fichero(img: Image.Image) -> bytearray:
     rotated = img.rotate(90, expand=True)
     raster, width, height, bytes_per_row = image_to_raster_bytes(rotated)
@@ -141,20 +181,22 @@ def encode_fichero(img: Image.Image) -> bytearray:
     stream.extend(bytes([0x10, 0xFF, 0xFE, 0x45]))
     return stream
 
+
 def encode_escpos(img: Image.Image) -> bytearray:
     raster, width, height, bytes_per_row = image_to_raster_bytes(img)
     stream = bytearray()
-    stream.extend(b"\x1B\x40")  # Initialize printer
-    
+    stream.extend(b"\x1B\x40")
+
     xl = bytes_per_row & 0xFF
     xh = (bytes_per_row >> 8) & 0xFF
     yl = height & 0xFF
     yh = (height >> 8) & 0xFF
-    
+
     stream.extend(bytes([0x1D, 0x76, 0x30, 0x00, xl, xh, yl, yh]))
     stream.extend(raster)
     stream.extend(b"\x1D\x56\x41\x00")
     return stream
+
 
 def encode_tspl(img: Image.Image, width_mm: int, height_mm: int) -> bytearray:
     raster, width, height, bytes_per_row = image_to_raster_bytes(img)
@@ -178,19 +220,34 @@ def print_to_network(ip_address: str, payload: bytearray, port: int = 9100) -> b
     return True
 
 
-def get_print_payload(db: Session, entity_id: int, entity_name: str, qr_data: str, subtitle: str = "", prefix: str = "item") -> dict:
+def get_print_payload(
+    db: Session,
+    entity_id: int,
+    entity_name: str,
+    qr_data: str,
+    subtitle: str = "",
+    extra_line: str = "",
+    prefix: str = "item"
+) -> dict:
     transport = crud.get_setting_value(db, "printer_transport", "ble")
     language = crud.get_setting_value(db, "printer_language", "fichero")
-    
+
     width_mm_str = crud.get_setting_value(db, "label_width", "40")
     height_mm_str = crud.get_setting_value(db, "label_height", "15")
     width_mm = int(width_mm_str) if width_mm_str.isdigit() else 40
     height_mm = int(height_mm_str) if height_mm_str.isdigit() else 15
-    
+
     printer_ip = crud.get_setting_value(db, "printer_ip", "")
     ble_prefix = crud.get_setting_value(db, "printer_ble_name_prefix", "FICHERO,D11")
 
-    img = generate_label_image(entity_name, qr_data, subtitle, width_mm=width_mm, height_mm=height_mm)
+    img = generate_label_image(
+        entity_name,
+        qr_data,
+        subtitle=subtitle,
+        extra_line=extra_line,
+        width_mm=width_mm,
+        height_mm=height_mm
+    )
 
     if transport == "browser" or language == "pdf":
         buffered = io.BytesIO()
@@ -236,6 +293,7 @@ def get_print_payload(db: Session, entity_id: int, entity_name: str, qr_data: st
         "chunks": chunks,
         "ble_prefix": ble_prefix
     }
+
 
 def delete_label_image(entity_id: int, prefix: str = "item") -> bool:
     return True

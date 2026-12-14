@@ -2,6 +2,14 @@
 import { ref, onMounted, computed, nextTick } from "vue";
 import { api } from "./api";
 import { printLabel } from "./printerManager";
+import {
+  parseEngineeringValue,
+  formatEngineeringValue,
+  formatFieldDisplay,
+  CATEGORY_COLOR_CLASSES,
+} from "./engineering";
+import CategoryManagerModal from "./CategoryManagerModal.vue";
+import UsageModal from "./UsageModal.vue";
 import { Html5Qrcode } from "html5-qrcode";
 import {
   Package,
@@ -30,18 +38,29 @@ import {
   Sun,
   Moon,
   Laptop,
-  Download
+  Download,
+  Layers,
+  Cpu,
+  Disc,
+  Wrench,
+  Tag,
+  Zap,
+  Sliders,
+  History,
 } from "lucide-vue-next";
+
+const CATEGORY_ICONS = { Cpu, Disc, Wrench, Tag, Zap, Package, Layers };
 
 const items = ref([]);
 const locations = ref([]);
+const categories = ref([]);
 const searchQuery = ref("");
 const loading = ref(true);
 const selectedLocationId = ref(null);
+const selectedCategoryId = ref(null);
 const isSidebarOpenMobile = ref(false);
 
 const currentTheme = ref("system");
-
 const installPromptEvent = ref(null);
 
 const showItemModal = ref(false);
@@ -50,18 +69,22 @@ const showSettingsModal = ref(false);
 const showQrScannerModal = ref(false);
 const showDetailsModal = ref(false);
 const showBoxContentsModal = ref(false);
+const showCategoryManager = ref(false);
+const showUsageModal = ref(false);
 
 const aiLoading = ref(false);
 const editingItemId = ref(null);
 const editingLocationId = ref(null);
 const selectedItem = ref(null);
 const selectedLocation = ref(null);
+const usageTargetItem = ref(null);
 const boxContainedItems = ref([]);
+const engineeringInputs = ref({});
 
 let html5QrScanner = null;
 
 const systemSettings = ref({
-  print_enabled: true
+  print_enabled: true,
 });
 
 const settingsForm = ref({
@@ -73,7 +96,7 @@ const settingsForm = ref({
   label_width: 40,
   label_height: 15,
   printer_ip: "",
-  printer_ble_name_prefix: "FICHERO,D11"
+  printer_ble_name_prefix: "FICHERO,D11",
 });
 const availableModels = ref([]);
 const settingsSaving = ref(false);
@@ -89,7 +112,9 @@ const itemForm = ref({
   name: "",
   description: "",
   location_id: null,
+  category_id: null,
   quantity: 1,
+  usage_unit: "pcs",
   is_consumable: false,
   source_url: "",
   metadata_fields: {},
@@ -136,21 +161,51 @@ const installPwa = async () => {
 
 const getLocationIcon = (type) => {
   switch (type) {
-    case 'room': return Home;
-    case 'shelf': return Grid;
-    case 'drawer': return Inbox;
-    default: return Box;
+    case "room":
+      return Home;
+    case "shelf":
+      return Grid;
+    case "drawer":
+      return Inbox;
+    default:
+      return Box;
   }
 };
 
 const getLocationTypeBadgeClass = (type) => {
   switch (type) {
-    case 'room': return 'bg-purple-100 text-purple-700 border-purple-200 dark:bg-purple-950/60 dark:text-purple-300 dark:border-purple-800';
-    case 'shelf': return 'bg-blue-100 text-blue-700 border-blue-200 dark:bg-blue-950/60 dark:text-blue-300 dark:border-blue-800';
-    case 'drawer': return 'bg-amber-100 text-amber-700 border-amber-200 dark:bg-amber-950/60 dark:text-amber-300 dark:border-amber-800';
-    default: return 'bg-emerald-100 text-emerald-700 border-emerald-200 dark:bg-emerald-950/60 dark:text-emerald-300 dark:border-emerald-800';
+    case "room":
+      return "bg-purple-100 text-purple-700 border-purple-200 dark:bg-purple-950/60 dark:text-purple-300 dark:border-purple-800";
+    case "shelf":
+      return "bg-blue-100 text-blue-700 border-blue-200 dark:bg-blue-950/60 dark:text-blue-300 dark:border-blue-800";
+    case "drawer":
+      return "bg-amber-100 text-amber-700 border-amber-200 dark:bg-amber-950/60 dark:text-amber-300 dark:border-amber-800";
+    default:
+      return "bg-emerald-100 text-emerald-700 border-emerald-200 dark:bg-emerald-950/60 dark:text-emerald-300 dark:border-emerald-800";
   }
 };
+
+const getCategoryById = (catId) => categories.value.find((c) => c.id === catId) || null;
+const getCategoryIcon = (cat) => CATEGORY_ICONS[cat?.icon] || Tag;
+const getCategoryBadgeClass = (cat) =>
+  CATEGORY_COLOR_CLASSES[cat?.color] || CATEGORY_COLOR_CLASSES.indigo;
+
+const activeFormCategory = computed(() => getCategoryById(itemForm.value.category_id));
+
+const categorySchemaKeys = computed(() => {
+  if (!activeFormCategory.value?.fields_schema) return new Set();
+  return new Set(activeFormCategory.value.fields_schema.map((f) => f.key));
+});
+
+const extraCustomMetadataEntries = computed(() => {
+  const result = {};
+  for (const [k, v] of Object.entries(itemForm.value.metadata_fields || {})) {
+    if (!categorySchemaKeys.value.has(k)) {
+      result[k] = v;
+    }
+  }
+  return result;
+});
 
 const flattenedLocationTree = computed(() => {
   const result = [];
@@ -184,12 +239,14 @@ const activeContainer = computed(() => {
 const loadData = async () => {
   loading.value = true;
   try {
-    const [itemsRes, locationsRes] = await Promise.all([
+    const [itemsRes, locationsRes, categoriesRes] = await Promise.all([
       api.getItems(),
       api.getLocations(),
+      api.getCategories(),
     ]);
     items.value = itemsRes.data;
     locations.value = locationsRes.data;
+    categories.value = categoriesRes.data;
   } catch (err) {
     console.error("Failed to load inventory data:", err);
   } finally {
@@ -198,26 +255,93 @@ const loadData = async () => {
 };
 
 const displayedItems = computed(() => {
-  if (!selectedLocationId.value) return items.value;
+  let list = items.value;
 
-  const collectChildIds = (parentId) => {
-    const directChildren = locations.value.filter((l) => l.parent_id === parentId);
-    let ids = [parentId];
-    for (const child of directChildren) {
-      ids = ids.concat(collectChildIds(child.id));
-    }
-    return ids;
-  };
+  if (selectedCategoryId.value) {
+    list = list.filter((i) => i.category_id === selectedCategoryId.value);
+  }
 
-  const validLocationIds = collectChildIds(selectedLocationId.value);
-  return items.value.filter((i) => validLocationIds.includes(i.location_id));
+  if (selectedLocationId.value) {
+    const collectChildIds = (parentId) => {
+      const directChildren = locations.value.filter((l) => l.parent_id === parentId);
+      let ids = [parentId];
+      for (const child of directChildren) {
+        ids = ids.concat(collectChildIds(child.id));
+      }
+      return ids;
+    };
+    const validLocationIds = collectChildIds(selectedLocationId.value);
+    list = list.filter((i) => validLocationIds.includes(i.location_id));
+  }
+
+  return list;
 });
+
+const countItemsInCategory = (catId) => items.value.filter((i) => i.category_id === catId).length;
+
+const getCardDisplayFields = (item) => {
+  const meta = item.metadata_fields || {};
+  const cat = getCategoryById(item.category_id);
+  if (!cat || !cat.fields_schema?.length) {
+    return Object.entries(meta).map(([k, v]) => ({ key: k, label: k, display: String(v) }));
+  }
+
+  const shown = [];
+  const usedKeys = new Set();
+
+  for (const field of cat.fields_schema) {
+    usedKeys.add(field.key);
+    if (field.unit_field) usedKeys.add(field.unit_field);
+    if (!field.show_on_card) continue;
+    const formatted = formatFieldDisplay(field, meta);
+    if (formatted) {
+      shown.push({ key: field.key, label: field.label, display: formatted });
+    }
+  }
+
+  for (const [k, v] of Object.entries(meta)) {
+    if (!usedKeys.has(k) && v !== null && v !== undefined && v !== "") {
+      shown.push({ key: k, label: k, display: String(v) });
+    }
+  }
+
+  return shown;
+};
+
+const getAllDetailFields = (item) => {
+  const meta = item.metadata_fields || {};
+  const cat = getCategoryById(item.category_id);
+  if (!cat || !cat.fields_schema?.length) {
+    return Object.entries(meta).map(([k, v]) => ({ key: k, label: k, display: String(v) }));
+  }
+
+  const list = [];
+  const handled = new Set();
+
+  for (const field of cat.fields_schema) {
+    handled.add(field.key);
+    if (field.type === "engineering" && field.unit_field) {
+      handled.add(field.unit_field);
+    }
+    const display = formatFieldDisplay(field, meta);
+    if (display) {
+      list.push({ key: field.key, label: field.label, display });
+    }
+  }
+
+  for (const [k, v] of Object.entries(meta)) {
+    if (!handled.has(k) && v !== null && v !== undefined && v !== "") {
+      list.push({ key: k, label: k, display: String(v) });
+    }
+  }
+  return list;
+};
 
 const handleSearch = async () => {
   if (!searchQuery.value.trim()) return loadData();
   loading.value = true;
   try {
-    const res = await api.searchItems(searchQuery.value);
+    const res = await api.searchItems(searchQuery.value, selectedCategoryId.value);
     items.value = res.data;
   } catch (err) {
     console.error("Search failed:", err);
@@ -284,15 +408,52 @@ const printLocationLabel = async (locationId) => {
   await printLabel(() => api.getLocationPrintPayload(locationId));
 };
 
+const quickUseOne = async (item) => {
+  if ((item.quantity || 0) <= 0) {
+    openUsageModal(item);
+    return;
+  }
+  try {
+    const res = await api.recordItemUsage(item.id, {
+      action: "use",
+      amount: 1,
+      note: "Scalatura rapida (-1)",
+    });
+    const updated = res.data.item;
+    const idx = items.value.findIndex((i) => i.id === updated.id);
+    if (idx !== -1) items.value[idx] = updated;
+    if (selectedItem.value?.id === updated.id) selectedItem.value = updated;
+  } catch (err) {
+    alert(err.response?.data?.detail || err.message);
+  }
+};
+
+const openUsageModal = (item) => {
+  usageTargetItem.value = item;
+  showUsageModal.value = true;
+};
+
+const onUsageUpdated = async (updatedItem) => {
+  const idx = items.value.findIndex((i) => i.id === updatedItem.id);
+  if (idx !== -1) items.value[idx] = updatedItem;
+  if (selectedItem.value?.id === updatedItem.id) selectedItem.value = updatedItem;
+  usageTargetItem.value = updatedItem;
+};
+
 const adjustQuantity = async (delta) => {
   if (!selectedItem.value) return;
-  const newQty = Math.max(0, (selectedItem.value.quantity || 0) + delta);
+  const action = delta < 0 ? "use" : "restock";
+  const amount = Math.abs(delta);
   try {
-    const res = await api.updateItem(selectedItem.value.id, { quantity: newQty });
-    selectedItem.value.quantity = res.data.quantity;
+    const res = await api.recordItemUsage(selectedItem.value.id, {
+      action,
+      amount,
+      note: delta < 0 ? "Quick decrement (-1)" : "Quick restock (+1)",
+    });
+    selectedItem.value = res.data.item;
     await loadData();
   } catch (err) {
-    alert("Failed to update quantity: " + err.message);
+    alert(err.response?.data?.detail || err.message);
   }
 };
 
@@ -309,7 +470,7 @@ const openSettingsModal = async () => {
   try {
     const res = await api.getSettings();
     const d = res.data;
-    
+
     settingsForm.value = {
       gemini_api_key: d.gemini_api_key || "",
       gemini_model: d.gemini_model || "gemini-3.5-flash-lite",
@@ -319,7 +480,7 @@ const openSettingsModal = async () => {
       label_width: d.label_width || 40,
       label_height: d.label_height || 15,
       printer_ip: d.printer_ip || "",
-      printer_ble_name_prefix: d.printer_ble_name_prefix || "FICHERO,D11"
+      printer_ble_name_prefix: d.printer_ble_name_prefix || "FICHERO,D11",
     };
     availableModels.value = d.available_models || [];
     showSettingsModal.value = true;
@@ -333,7 +494,7 @@ const saveSettings = async () => {
   try {
     await api.updateSettings(settingsForm.value);
     showSettingsModal.value = false;
-    await loadSettings(); 
+    await loadSettings();
     alert("Settings saved successfully!");
   } catch (err) {
     alert("Failed to save settings: " + err.message);
@@ -342,10 +503,67 @@ const saveSettings = async () => {
   }
 };
 
+const syncEngineeringInputsFromForm = () => {
+  const nextInputs = {};
+  const cat = getCategoryById(itemForm.value.category_id);
+  if (cat?.fields_schema) {
+    for (const field of cat.fields_schema) {
+      if (field.type === "engineering") {
+        const val = itemForm.value.metadata_fields?.[field.key];
+        const unit = itemForm.value.metadata_fields?.[field.unit_field || "unit"] || "";
+        nextInputs[field.key] =
+          val !== undefined && val !== null && val !== ""
+            ? formatEngineeringValue(val, unit)
+            : "";
+      }
+    }
+  }
+  engineeringInputs.value = nextInputs;
+};
+
+const handleCategoryChange = (newCatId) => {
+  itemForm.value.category_id = newCatId;
+  const cat = getCategoryById(newCatId);
+  if (cat && !editingItemId.value) {
+    itemForm.value.is_consumable = cat.default_is_consumable;
+    itemForm.value.usage_unit = cat.default_usage_unit || "pcs";
+  }
+  if (cat?.fields_schema) {
+    for (const field of cat.fields_schema) {
+      if (field.type === "engineering") {
+        const unitKey = field.unit_field || "unit";
+        if (!itemForm.value.metadata_fields[unitKey]) {
+          const unitFieldSchema = cat.fields_schema.find((f) => f.key === unitKey);
+          if (unitFieldSchema?.options?.length) {
+            itemForm.value.metadata_fields[unitKey] = unitFieldSchema.options[0];
+          }
+        }
+      }
+    }
+  }
+  syncEngineeringInputsFromForm();
+};
+
+const onEngineeringInput = (field, rawText) => {
+  engineeringInputs.value[field.key] = rawText;
+  const parsed = parseEngineeringValue(rawText);
+  if (parsed.value !== null) {
+    itemForm.value.metadata_fields[field.key] = parsed.value;
+    if (parsed.unit) {
+      itemForm.value.metadata_fields[field.unit_field || "unit"] = parsed.unit;
+    }
+  } else if (!rawText.trim()) {
+    delete itemForm.value.metadata_fields[field.key];
+  }
+};
+
 const openCreateItemModal = (targetLocationId = null) => {
   editingItemId.value = null;
   resetItemForm();
   itemForm.value.location_id = targetLocationId || selectedLocationId.value || null;
+  if (selectedCategoryId.value) {
+    handleCategoryChange(selectedCategoryId.value);
+  }
   showItemModal.value = true;
 };
 
@@ -355,11 +573,14 @@ const openEditItemModal = (item) => {
     name: item.name,
     description: item.description || "",
     location_id: item.location_id,
+    category_id: item.category_id || null,
     quantity: item.quantity,
+    usage_unit: item.usage_unit || "pcs",
     is_consumable: item.is_consumable,
     source_url: item.source_url || "",
     metadata_fields: item.metadata_fields ? { ...item.metadata_fields } : {},
   };
+  syncEngineeringInputsFromForm();
   showDetailsModal.value = false;
   showBoxContentsModal.value = false;
   showItemModal.value = true;
@@ -436,16 +657,24 @@ const handleImageUpload = async (event) => {
   aiLoading.value = true;
   const formData = new FormData();
   formData.append("file", file);
+  if (itemForm.value.category_id) {
+    formData.append("category_id", String(itemForm.value.category_id));
+  }
 
   try {
     const res = await api.analyzeImage(formData);
     const aiData = res.data;
 
+    if (!itemForm.value.category_id && aiData.suggested_category_id) {
+      itemForm.value.category_id = aiData.suggested_category_id;
+    }
     itemForm.value.name = aiData.name || "";
     itemForm.value.description = aiData.description || "";
-    itemForm.value.quantity = aiData.quantity || 1;
-    itemForm.value.is_consumable = aiData.is_consumable || false;
+    itemForm.value.quantity = aiData.quantity ?? 1;
+    itemForm.value.is_consumable = aiData.is_consumable ?? false;
+    itemForm.value.usage_unit = aiData.usage_unit || itemForm.value.usage_unit || "pcs";
     itemForm.value.metadata_fields = aiData.metadata_fields || {};
+    syncEngineeringInputsFromForm();
   } catch (err) {
     alert("AI Analysis failed: " + (err.response?.data?.detail || err.message));
   } finally {
@@ -496,11 +725,14 @@ const resetItemForm = () => {
     name: "",
     description: "",
     location_id: null,
+    category_id: null,
     quantity: 1,
+    usage_unit: "pcs",
     is_consumable: false,
     source_url: "",
     metadata_fields: {},
   };
+  engineeringInputs.value = {};
   editingItemId.value = null;
 };
 
@@ -532,7 +764,7 @@ onMounted(() => {
             v-model="searchQuery"
             @keyup.enter="handleSearch"
             type="text"
-            placeholder="Search items, specs, QR..."
+            placeholder="Cerca nomi, 10k, 100nF, 0805, QR..."
             class="w-full bg-indigo-700/60 dark:bg-indigo-900/60 text-white placeholder-indigo-300 text-xs sm:text-sm rounded-lg pl-8 pr-8 py-1.5 sm:py-2 border border-indigo-500 dark:border-indigo-800 focus:outline-none focus:ring-2 focus:ring-white truncate"
           />
           <Search class="w-3.5 h-3.5 text-indigo-300 absolute left-2.5" />
@@ -546,6 +778,15 @@ onMounted(() => {
         </div>
 
         <div class="flex items-center gap-1.5 sm:gap-2 shrink-0">
+          <button
+            @click="showCategoryManager = true"
+            class="p-1.5 sm:p-2 bg-indigo-700/60 dark:bg-indigo-900/60 hover:bg-indigo-700 dark:hover:bg-indigo-800 rounded-lg text-white transition cursor-pointer flex items-center gap-1.5 text-xs font-medium"
+            title="Template Categorie Modulari"
+          >
+            <Layers class="w-4 h-4 sm:w-5 sm:h-5 text-indigo-100" />
+            <span class="hidden lg:inline">Templates</span>
+          </button>
+
           <button
             @click="openSettingsModal"
             class="p-1.5 sm:p-2 bg-indigo-700/60 dark:bg-indigo-900/60 hover:bg-indigo-700 dark:hover:bg-indigo-800 rounded-lg text-white transition cursor-pointer"
@@ -566,8 +807,52 @@ onMounted(() => {
     </header>
 
     <main class="flex-grow max-w-7xl mx-auto px-3 sm:px-4 py-4 sm:py-6 w-full grid grid-cols-1 md:grid-cols-4 gap-4 sm:gap-6">
-      
       <aside class="md:col-span-1 space-y-4">
+        <div class="bg-white dark:bg-gray-900 rounded-xl shadow-sm border border-gray-100 dark:border-gray-800 p-3 sm:p-4 transition-colors">
+          <div class="flex items-center justify-between mb-2">
+            <div class="flex items-center gap-1.5">
+              <Layers class="w-4 h-4 text-indigo-600 dark:text-indigo-400 shrink-0" />
+              <h2 class="font-semibold text-gray-800 dark:text-gray-200 text-xs sm:text-sm">
+                Categorie
+              </h2>
+            </div>
+            <button
+              @click="showCategoryManager = true"
+              class="text-[11px] bg-indigo-50 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-300 hover:bg-indigo-100 dark:hover:bg-indigo-900/60 font-semibold px-2 py-0.5 rounded-md flex items-center gap-1 cursor-pointer transition"
+              title="Gestisci template"
+            >
+              <Sliders class="w-3 h-3" /> Gestisci
+            </button>
+          </div>
+
+          <div class="space-y-1">
+            <div
+              @click="selectedCategoryId = null"
+              class="flex items-center justify-between text-xs py-1.5 px-2.5 rounded-lg cursor-pointer transition"
+              :class="selectedCategoryId === null ? 'bg-indigo-50 dark:bg-indigo-950/80 text-indigo-700 dark:text-indigo-300 font-bold' : 'hover:bg-gray-50 dark:hover:bg-gray-800/50 text-gray-700 dark:text-gray-300'"
+            >
+              <span>Tutte le Categorie</span>
+              <span class="text-[10px] bg-gray-100 dark:bg-gray-800 text-gray-500 px-2 py-0.5 rounded-full">{{ items.length }}</span>
+            </div>
+
+            <div
+              v-for="cat in categories"
+              :key="cat.id"
+              @click="selectedCategoryId = selectedCategoryId === cat.id ? null : cat.id"
+              class="flex items-center justify-between text-xs py-1.5 px-2.5 rounded-lg cursor-pointer transition"
+              :class="selectedCategoryId === cat.id ? 'bg-indigo-50 dark:bg-indigo-950/80 text-indigo-700 dark:text-indigo-300 font-bold' : 'hover:bg-gray-50 dark:hover:bg-gray-800/50 text-gray-700 dark:text-gray-300'"
+            >
+              <div class="flex items-center gap-2 truncate">
+                <component :is="getCategoryIcon(cat)" class="w-3.5 h-3.5 shrink-0 text-gray-400" />
+                <span class="truncate">{{ cat.name }}</span>
+              </div>
+              <span class="text-[10px] bg-gray-100 dark:bg-gray-800 text-gray-500 px-2 py-0.5 rounded-full">
+                {{ countItemsInCategory(cat.id) }}
+              </span>
+            </div>
+          </div>
+        </div>
+
         <div class="bg-white dark:bg-gray-900 rounded-xl shadow-sm border border-gray-100 dark:border-gray-800 p-3 sm:p-4 transition-colors">
           <div class="flex items-center justify-between mb-2">
             <div
@@ -610,7 +895,7 @@ onMounted(() => {
               No storage locations yet.<br/>Click "+ Room" to create one.
             </div>
 
-            <div v-else class="space-y-1 max-h-[300px] md:max-h-[600px] overflow-y-auto pr-1">
+            <div v-else class="space-y-1 max-h-[300px] md:max-h-[450px] overflow-y-auto pr-1">
               <div
                 v-for="loc in flattenedLocationTree"
                 :key="loc.id"
@@ -662,7 +947,6 @@ onMounted(() => {
       </aside>
 
       <section class="md:col-span-3 space-y-4">
-
         <div v-if="activeContainer" class="bg-white dark:bg-gray-900 rounded-xl shadow-sm border border-gray-100 dark:border-gray-800 p-3 sm:p-4 transition-colors">
           <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
             <div class="flex items-start gap-2.5 sm:gap-3">
@@ -716,17 +1000,28 @@ onMounted(() => {
         </div>
 
         <div class="flex items-center justify-between">
-          <h3 class="text-xs sm:text-sm font-bold text-gray-700 dark:text-gray-300">
-            Items Stored Here ({{ displayedItems.length }})
+          <h3 class="text-xs sm:text-sm font-bold text-gray-700 dark:text-gray-300 flex items-center gap-2">
+            <span>Oggetti ({{ displayedItems.length }})</span>
+            <span
+              v-if="selectedCategoryId && getCategoryById(selectedCategoryId)"
+              class="text-[10px] px-2 py-0.5 rounded-full border"
+              :class="getCategoryBadgeClass(getCategoryById(selectedCategoryId))"
+            >
+              {{ getCategoryById(selectedCategoryId).name }}
+            </span>
           </h3>
-          <span v-if="selectedLocationId" @click="selectedLocationId = null" class="text-xs text-indigo-600 dark:text-indigo-400 hover:underline cursor-pointer font-medium">
-            Clear filter (Show All)
+          <span
+            v-if="selectedLocationId || selectedCategoryId"
+            @click="selectedLocationId = null; selectedCategoryId = null"
+            class="text-xs text-indigo-600 dark:text-indigo-400 hover:underline cursor-pointer font-medium"
+          >
+            Mostra tutti
           </span>
         </div>
 
         <div v-if="loading" class="text-center py-12 text-gray-400 text-sm">Loading inventory...</div>
         <div v-else-if="displayedItems.length === 0" class="bg-white dark:bg-gray-900 rounded-xl border border-gray-100 dark:border-gray-800 p-8 text-center text-gray-500 dark:text-gray-400 text-xs sm:text-sm">
-          No items found in this container. Click "Store Item" to add something.
+          Nessun oggetto trovato con i filtri attuali.
         </div>
 
         <div v-else class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3 sm:gap-4">
@@ -745,34 +1040,44 @@ onMounted(() => {
                 </h3>
                 <span
                   class="text-[11px] sm:text-xs px-2 py-0.5 rounded font-medium shrink-0"
-                  :class="item.is_consumable ? 'bg-amber-50 dark:bg-amber-950/60 text-amber-700 dark:text-amber-400 border border-amber-200 dark:border-amber-800' : 'bg-blue-50 dark:bg-blue-950/60 text-blue-700 dark:text-blue-400 border border-blue-200 dark:border-blue-800'"
+                  :class="item.quantity === 0 ? 'bg-rose-50 dark:bg-rose-950/60 text-rose-700 dark:text-rose-400 border border-rose-200 dark:border-rose-800' : item.is_consumable ? 'bg-amber-50 dark:bg-amber-950/60 text-amber-700 dark:text-amber-400 border border-amber-200 dark:border-amber-800' : 'bg-blue-50 dark:bg-blue-950/60 text-blue-700 dark:text-blue-400 border border-blue-200 dark:border-blue-800'"
                 >
-                  Qty: {{ item.quantity }}
+                  {{ item.quantity }} {{ item.usage_unit || "pcs" }}
                 </span>
               </div>
 
-              <div v-if="item.qr_code" class="flex items-center gap-1 text-[11px] text-gray-400 font-mono mb-2">
-                <QrCode class="w-3 h-3" />
-                <span>{{ item.qr_code }}</span>
+              <div class="flex items-center flex-wrap gap-1.5 mb-2">
+                <span
+                  v-if="item.category_id && getCategoryById(item.category_id)"
+                  class="inline-flex items-center gap-1 text-[10px] font-semibold px-1.5 py-0.5 rounded border"
+                  :class="getCategoryBadgeClass(getCategoryById(item.category_id))"
+                >
+                  <component :is="getCategoryIcon(getCategoryById(item.category_id))" class="w-2.5 h-2.5" />
+                  {{ getCategoryById(item.category_id).name }}
+                </span>
+                <span v-if="item.qr_code" class="flex items-center gap-0.5 text-[10px] text-gray-400 font-mono">
+                  <QrCode class="w-2.5 h-2.5" />
+                  {{ item.qr_code }}
+                </span>
               </div>
 
               <p class="text-xs text-gray-500 dark:text-gray-400 line-clamp-2 mb-3">
                 {{ item.description || "No description provided." }}
               </p>
 
-              <div v-if="item.metadata_fields && Object.keys(item.metadata_fields).length" class="flex flex-wrap gap-1 mb-3">
+              <div v-if="getCardDisplayFields(item).length" class="flex flex-wrap gap-1 mb-3">
                 <span
-                  v-for="(val, key) in item.metadata_fields"
-                  :key="key"
+                  v-for="field in getCardDisplayFields(item)"
+                  :key="field.key"
                   class="text-[10px] bg-gray-100 dark:bg-gray-800 text-gray-600 dark:text-gray-300 px-1.5 py-0.5 rounded"
                 >
-                  <strong>{{ key }}:</strong> {{ val }}
+                  <strong>{{ field.label }}:</strong> {{ field.display }}
                 </span>
               </div>
             </div>
 
             <div class="border-t border-gray-50 dark:border-gray-800 pt-2.5 flex items-center justify-between text-xs text-gray-500 dark:text-gray-400">
-              <span class="flex items-center gap-1 text-gray-600 dark:text-gray-400 font-medium truncate max-w-[120px] sm:max-w-[140px]" :title="getLocationBreadcrumbs(item.location_id).map(c=>c.name).join(' > ')">
+              <span class="flex items-center gap-1 text-gray-600 dark:text-gray-400 font-medium truncate max-w-[110px]" :title="getLocationBreadcrumbs(item.location_id).map(c=>c.name).join(' > ')">
                 <MapPin class="w-3.5 h-3.5 text-gray-400 shrink-0" />
                 <span class="truncate">
                   {{ getLocationBreadcrumbs(item.location_id).map(c => c.name).join(' > ') || 'Unassigned' }}
@@ -780,6 +1085,20 @@ onMounted(() => {
               </span>
 
               <div class="flex items-center gap-1">
+                <button
+                  @click="quickUseOne(item)"
+                  class="px-1.5 py-0.5 text-[10px] font-bold bg-rose-50 dark:bg-rose-950/60 text-rose-600 dark:text-rose-300 hover:bg-rose-100 rounded border border-rose-200 dark:border-rose-800 transition cursor-pointer"
+                  title="Scala 1 unità"
+                >
+                  -1
+                </button>
+                <button
+                  @click="openUsageModal(item)"
+                  class="p-1 hover:text-indigo-600 dark:hover:text-indigo-400 rounded transition cursor-pointer"
+                  title="Uso / Scalatura & Storico"
+                >
+                  <History class="w-3.5 h-3.5" />
+                </button>
                 <a
                   v-if="item.source_url"
                   :href="item.source_url"
@@ -800,7 +1119,7 @@ onMounted(() => {
                   v-if="systemSettings.print_enabled"
                   @click="printItemLabel(item.id)"
                   class="p-1 hover:text-indigo-600 dark:hover:text-indigo-400 rounded transition cursor-pointer"
-                  title="Print label via Web Bluetooth"
+                  title="Print label"
                 >
                   <Printer class="w-3.5 h-3.5" />
                 </button>
@@ -817,6 +1136,20 @@ onMounted(() => {
         </div>
       </section>
     </main>
+
+    <CategoryManagerModal
+      :show="showCategoryManager"
+      :categories="categories"
+      @close="showCategoryManager = false"
+      @updated="loadData"
+    />
+
+    <UsageModal
+      :show="showUsageModal"
+      :item="usageTargetItem"
+      @close="showUsageModal = false"
+      @updated="onUsageUpdated"
+    />
 
     <div
       v-if="showSettingsModal"
@@ -894,61 +1227,61 @@ onMounted(() => {
               />
             </div>
 
-          <div class="border-t border-gray-100 dark:border-gray-800 pt-4 space-y-4">
-            <div class="flex items-center justify-between">
-              <label class="text-sm font-bold text-gray-900 dark:text-gray-100 flex items-center gap-2">
-                <Printer class="w-4 h-4 text-indigo-600 dark:text-indigo-400" />
-                Hardware Printing
-              </label>
-              <label class="relative inline-flex items-center cursor-pointer">
-                <input type="checkbox" v-model="settingsForm.print_enabled" class="sr-only peer">
-                <div class="w-9 h-5 bg-gray-200 peer-focus:outline-none peer-focus:ring-2 peer-focus:ring-indigo-300 dark:peer-focus:ring-indigo-800 rounded-full peer dark:bg-gray-700 peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-gray-300 after:border after:rounded-full after:h-4 after:w-4 after:transition-all dark:border-gray-600 peer-checked:bg-indigo-600"></div>
-              </label>
+            <div class="border-t border-gray-100 dark:border-gray-800 pt-4 space-y-4">
+              <div class="flex items-center justify-between">
+                <label class="text-sm font-bold text-gray-900 dark:text-gray-100 flex items-center gap-2">
+                  <Printer class="w-4 h-4 text-indigo-600 dark:text-indigo-400" />
+                  Hardware Printing
+                </label>
+                <label class="relative inline-flex items-center cursor-pointer">
+                  <input type="checkbox" v-model="settingsForm.print_enabled" class="sr-only peer" />
+                  <div class="w-9 h-5 bg-gray-200 peer-focus:outline-none peer-focus:ring-2 peer-focus:ring-indigo-300 dark:peer-focus:ring-indigo-800 rounded-full peer dark:bg-gray-700 peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-gray-300 after:border after:rounded-full after:h-4 after:w-4 after:transition-all dark:border-gray-600 peer-checked:bg-indigo-600"></div>
+                </label>
+              </div>
+
+              <div v-if="settingsForm.print_enabled" class="space-y-3 p-3 bg-gray-50 dark:bg-gray-800/50 rounded-xl border border-gray-100 dark:border-gray-800">
+                <div class="grid grid-cols-2 gap-3">
+                  <div>
+                    <label class="block text-[10px] font-bold text-gray-500 uppercase tracking-wide mb-1">Connection</label>
+                    <select v-model="settingsForm.printer_transport" class="w-full text-xs border border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-900 text-gray-900 dark:text-gray-100 rounded-lg p-2 outline-none">
+                      <option value="browser">System Browser (PDF)</option>
+                      <option value="ble">Web Bluetooth</option>
+                      <option value="network">Network (Wi-Fi/LAN)</option>
+                    </select>
+                  </div>
+                  <div>
+                    <label class="block text-[10px] font-bold text-gray-500 uppercase tracking-wide mb-1">Language/Brand</label>
+                    <select v-model="settingsForm.printer_language" class="w-full text-xs border border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-900 text-gray-900 dark:text-gray-100 rounded-lg p-2 outline-none">
+                      <option value="pdf">Generic PDF</option>
+                      <option value="fichero">Fichero / Niimbot D11</option>
+                      <option value="escpos">Standard ESC/POS</option>
+                      <option value="tspl">TSPL (Phomemo/TSC)</option>
+                    </select>
+                  </div>
+                </div>
+
+                <div class="grid grid-cols-2 gap-3">
+                  <div>
+                    <label class="block text-[10px] font-bold text-gray-500 uppercase tracking-wide mb-1">Width (mm)</label>
+                    <input v-model.number="settingsForm.label_width" type="number" class="w-full text-xs border border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-900 text-gray-900 dark:text-gray-100 rounded-lg p-2 outline-none" />
+                  </div>
+                  <div>
+                    <label class="block text-[10px] font-bold text-gray-500 uppercase tracking-wide mb-1">Height (mm)</label>
+                    <input v-model.number="settingsForm.label_height" type="number" class="w-full text-xs border border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-900 text-gray-900 dark:text-gray-100 rounded-lg p-2 outline-none" />
+                  </div>
+                </div>
+
+                <div v-if="settingsForm.printer_transport === 'ble'">
+                  <label class="block text-[10px] font-bold text-gray-500 uppercase tracking-wide mb-1">Bluetooth Prefixes (comma separated)</label>
+                  <input v-model="settingsForm.printer_ble_name_prefix" placeholder="FICHERO,D11" class="w-full text-xs border border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-900 text-gray-900 dark:text-gray-100 rounded-lg p-2 outline-none" />
+                </div>
+
+                <div v-if="settingsForm.printer_transport === 'network'">
+                  <label class="block text-[10px] font-bold text-gray-500 uppercase tracking-wide mb-1">Printer IP Address</label>
+                  <input v-model="settingsForm.printer_ip" placeholder="192.168.1.X:9100" class="w-full text-xs border border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-900 text-gray-900 dark:text-gray-100 rounded-lg p-2 outline-none" />
+                </div>
+              </div>
             </div>
-
-            <div v-if="settingsForm.print_enabled" class="space-y-3 p-3 bg-gray-50 dark:bg-gray-800/50 rounded-xl border border-gray-100 dark:border-gray-800">
-              <div class="grid grid-cols-2 gap-3">
-                <div>
-                  <label class="block text-[10px] font-bold text-gray-500 uppercase tracking-wide mb-1">Connection</label>
-                  <select v-model="settingsForm.printer_transport" class="w-full text-xs border border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-900 text-gray-900 dark:text-gray-100 rounded-lg p-2 outline-none">
-                    <option value="browser">System Browser (PDF)</option>
-                    <option value="ble">Web Bluetooth</option>
-                    <option value="network">Network (Wi-Fi/LAN)</option>
-                  </select>
-                </div>
-                <div>
-                  <label class="block text-[10px] font-bold text-gray-500 uppercase tracking-wide mb-1">Language/Brand</label>
-                  <select v-model="settingsForm.printer_language" class="w-full text-xs border border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-900 text-gray-900 dark:text-gray-100 rounded-lg p-2 outline-none">
-                    <option value="pdf">Generic PDF</option>
-                    <option value="fichero">Fichero / Niimbot D11</option>
-                    <option value="escpos">Standard ESC/POS</option>
-                    <option value="tspl">TSPL (Phomemo/TSC)</option>
-                  </select>
-                </div>
-              </div>
-
-              <div class="grid grid-cols-2 gap-3">
-                <div>
-                  <label class="block text-[10px] font-bold text-gray-500 uppercase tracking-wide mb-1">Width (mm)</label>
-                  <input v-model.number="settingsForm.label_width" type="number" class="w-full text-xs border border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-900 text-gray-900 dark:text-gray-100 rounded-lg p-2 outline-none" />
-                </div>
-                <div>
-                  <label class="block text-[10px] font-bold text-gray-500 uppercase tracking-wide mb-1">Height (mm)</label>
-                  <input v-model.number="settingsForm.label_height" type="number" class="w-full text-xs border border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-900 text-gray-900 dark:text-gray-100 rounded-lg p-2 outline-none" />
-                </div>
-              </div>
-
-              <div v-if="settingsForm.printer_transport === 'ble'">
-                <label class="block text-[10px] font-bold text-gray-500 uppercase tracking-wide mb-1">Bluetooth Prefixes (comma separated)</label>
-                <input v-model="settingsForm.printer_ble_name_prefix" placeholder="FICHERO,D11" class="w-full text-xs border border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-900 text-gray-900 dark:text-gray-100 rounded-lg p-2 outline-none" />
-              </div>
-
-              <div v-if="settingsForm.printer_transport === 'network'">
-                <label class="block text-[10px] font-bold text-gray-500 uppercase tracking-wide mb-1">Printer IP Address</label>
-                <input v-model="settingsForm.printer_ip" placeholder="192.168.1.X:9100" class="w-full text-xs border border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-900 text-gray-900 dark:text-gray-100 rounded-lg p-2 outline-none" />
-              </div>
-            </div>
-          </div>
 
             <div>
               <label class="block text-xs font-semibold text-gray-700 dark:text-gray-300 mb-1">Gemini Model</label>
@@ -1052,7 +1385,7 @@ onMounted(() => {
             <label class="block text-xs font-semibold text-gray-700 dark:text-gray-300 mb-1">Container Name *</label>
             <input
               v-model="locationForm.name"
-              placeholder="e.g. Box #12 - Screws, Shelf A, Lab"
+              placeholder="e.g. Box #12 - Resistors, Shelf A, Lab"
               class="w-full text-xs sm:text-sm border border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-800 text-gray-900 dark:text-gray-100 rounded-lg p-2.5 focus:ring-2 focus:ring-indigo-500 outline-none"
             />
           </div>
@@ -1170,9 +1503,18 @@ onMounted(() => {
                 <p class="text-xs sm:text-sm font-semibold text-gray-900 dark:text-gray-100">{{ item.name }}</p>
                 <p class="text-[10px] text-gray-400">{{ item.qr_code }}</p>
               </div>
-              <span class="text-xs font-bold bg-white dark:bg-gray-900 px-2 py-0.5 rounded border border-gray-200 dark:border-gray-700">
-                Qty: {{ item.quantity }}
-              </span>
+              <div class="flex items-center gap-2">
+                <button
+                  @click.stop="quickUseOne(item)"
+                  class="px-2 py-0.5 text-[10px] font-bold bg-rose-50 dark:bg-rose-950 text-rose-600 rounded border border-rose-200 dark:border-rose-800 cursor-pointer"
+                  title="Scala 1"
+                >
+                  -1
+                </button>
+                <span class="text-xs font-bold bg-white dark:bg-gray-900 px-2 py-0.5 rounded border border-gray-200 dark:border-gray-700">
+                  {{ item.quantity }} {{ item.usage_unit || "pcs" }}
+                </span>
+              </div>
             </div>
           </div>
         </div>
@@ -1202,15 +1544,23 @@ onMounted(() => {
       <div class="bg-white dark:bg-gray-900 rounded-2xl shadow-2xl max-w-lg w-full p-4 sm:p-6 space-y-4 my-auto max-h-[92vh] overflow-y-auto border dark:border-gray-800 transition-colors">
         <div class="flex justify-between items-start">
           <div>
-            <div class="flex items-center gap-1.5 mb-1">
+            <div class="flex items-center flex-wrap gap-1.5 mb-1">
               <span class="text-xs font-mono bg-indigo-50 dark:bg-indigo-950/80 text-indigo-700 dark:text-indigo-300 px-2 py-0.5 rounded font-semibold">
                 {{ selectedItem.qr_code }}
+              </span>
+              <span
+                v-if="selectedItem.category_id && getCategoryById(selectedItem.category_id)"
+                class="inline-flex items-center gap-1 text-xs px-2 py-0.5 rounded border font-semibold"
+                :class="getCategoryBadgeClass(getCategoryById(selectedItem.category_id))"
+              >
+                <component :is="getCategoryIcon(getCategoryById(selectedItem.category_id))" class="w-3 h-3" />
+                {{ getCategoryById(selectedItem.category_id).name }}
               </span>
               <span
                 class="text-xs px-2 py-0.5 rounded font-medium"
                 :class="selectedItem.is_consumable ? 'bg-amber-50 dark:bg-amber-950/60 text-amber-700 dark:text-amber-400 border border-amber-200 dark:border-amber-800' : 'bg-blue-50 dark:bg-blue-950/60 text-blue-700 dark:text-blue-400 border border-blue-200 dark:border-blue-800'"
               >
-                {{ selectedItem.is_consumable ? 'Consumable' : 'Asset' }}
+                {{ selectedItem.is_consumable ? "Consumable" : "Asset" }}
               </span>
             </div>
             <h3 class="text-lg sm:text-xl font-bold text-gray-900 dark:text-gray-100">{{ selectedItem.name }}</h3>
@@ -1235,7 +1585,7 @@ onMounted(() => {
           </div>
 
           <div class="border border-gray-100 dark:border-gray-800 p-2.5 sm:p-3 rounded-xl bg-gray-50/50 dark:bg-gray-800/40 flex flex-col justify-between">
-            <span class="text-[11px] text-gray-400 mb-1">Stock Quantity</span>
+            <span class="text-[11px] text-gray-400 mb-1">Stock ({{ selectedItem.usage_unit || "pcs" }})</span>
             <div class="flex items-center justify-between">
               <button
                 @click="adjustQuantity(-1)"
@@ -1243,7 +1593,9 @@ onMounted(() => {
               >
                 <Minus class="w-3.5 h-3.5" />
               </button>
-              <span class="text-sm sm:text-base font-bold text-gray-900 dark:text-gray-100">{{ selectedItem.quantity }}</span>
+              <span class="text-sm sm:text-base font-bold text-gray-900 dark:text-gray-100">
+                {{ selectedItem.quantity }} {{ selectedItem.usage_unit || "pcs" }}
+              </span>
               <button
                 @click="adjustQuantity(1)"
                 class="w-7 h-7 bg-white dark:bg-gray-700 border border-gray-200 dark:border-gray-600 hover:bg-gray-100 dark:hover:bg-gray-600 rounded-lg flex items-center justify-center font-bold text-gray-600 dark:text-gray-200 cursor-pointer"
@@ -1254,16 +1606,24 @@ onMounted(() => {
           </div>
         </div>
 
-        <div v-if="selectedItem.metadata_fields && Object.keys(selectedItem.metadata_fields).length">
-          <label class="block text-xs font-semibold text-gray-500 dark:text-gray-400 uppercase tracking-wider mb-1.5">Specifications</label>
+        <button
+          @click="openUsageModal(selectedItem)"
+          class="w-full py-2 text-xs font-semibold bg-indigo-50 dark:bg-indigo-950/60 hover:bg-indigo-100 dark:hover:bg-indigo-900/60 text-indigo-700 dark:text-indigo-300 border border-indigo-200 dark:border-indigo-800 rounded-xl flex items-center justify-center gap-1.5 cursor-pointer transition"
+        >
+          <History class="w-4 h-4" />
+          <span>Usa / Scala Quantità, Rifornisci & Storico</span>
+        </button>
+
+        <div v-if="getAllDetailFields(selectedItem).length">
+          <label class="block text-xs font-semibold text-gray-500 dark:text-gray-400 uppercase tracking-wider mb-1.5">Specifiche & Attributi</label>
           <div class="grid grid-cols-2 gap-2">
             <div
-              v-for="(val, key) in selectedItem.metadata_fields"
-              :key="key"
+              v-for="field in getAllDetailFields(selectedItem)"
+              :key="field.key"
               class="bg-gray-50 dark:bg-gray-800/50 border border-gray-100 dark:border-gray-800 p-2 rounded-lg text-xs"
             >
-              <span class="text-gray-400 block capitalize text-[10px]">{{ key }}</span>
-              <span class="font-medium text-gray-800 dark:text-gray-200 break-words">{{ val }}</span>
+              <span class="text-gray-400 block text-[10px]">{{ field.label }}</span>
+              <span class="font-medium text-gray-800 dark:text-gray-200 break-words">{{ field.display }}</span>
             </div>
           </div>
         </div>
@@ -1308,6 +1668,31 @@ onMounted(() => {
           </button>
         </div>
 
+        <div>
+          <label class="block text-xs font-semibold text-gray-600 dark:text-gray-400 mb-1.5">Categoria / Template</label>
+          <div class="flex flex-wrap gap-1.5">
+            <button
+              type="button"
+              @click="handleCategoryChange(null)"
+              class="px-2.5 py-1.5 rounded-lg border text-xs font-semibold cursor-pointer transition"
+              :class="itemForm.category_id === null ? 'border-indigo-600 bg-indigo-50 dark:bg-indigo-950 text-indigo-700 dark:text-indigo-300' : 'border-gray-200 dark:border-gray-700 text-gray-500'"
+            >
+              Generico
+            </button>
+            <button
+              v-for="cat in categories"
+              :key="cat.id"
+              type="button"
+              @click="handleCategoryChange(cat.id)"
+              class="px-2.5 py-1.5 rounded-lg border text-xs font-semibold flex items-center gap-1.5 cursor-pointer transition"
+              :class="itemForm.category_id === cat.id ? [getCategoryBadgeClass(cat), 'ring-2 ring-indigo-500/30'] : 'border-gray-200 dark:border-gray-700 text-gray-600 dark:text-gray-300 hover:border-gray-300'"
+            >
+              <component :is="getCategoryIcon(cat)" class="w-3.5 h-3.5" />
+              <span>{{ cat.name }}</span>
+            </button>
+          </div>
+        </div>
+
         <div
           v-if="!editingItemId"
           class="bg-indigo-50 dark:bg-indigo-950/60 border border-indigo-100 dark:border-indigo-900 rounded-xl p-3 sm:p-4 flex items-center justify-between"
@@ -1319,7 +1704,9 @@ onMounted(() => {
             </div>
             <div>
               <p class="text-xs sm:text-sm font-semibold text-indigo-950 dark:text-indigo-200">AI Magic Fill</p>
-              <p class="text-[10px] sm:text-xs text-indigo-600 dark:text-indigo-400">Snap a photo to fill details</p>
+              <p class="text-[10px] sm:text-xs text-indigo-600 dark:text-indigo-400">
+                {{ activeFormCategory ? `Analisi ottimizzata per ${activeFormCategory.name}` : "Riconosce categoria e parametri" }}
+              </p>
             </div>
           </div>
 
@@ -1341,7 +1728,7 @@ onMounted(() => {
             <label class="block text-xs font-semibold text-gray-600 dark:text-gray-400 mb-1">Item Name *</label>
             <input
               v-model="itemForm.name"
-              placeholder="e.g. Ceramic Capacitor 100nF"
+              placeholder="e.g. Metal Film Resistor, PLA Filament"
               class="w-full text-xs sm:text-sm border border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-800 text-gray-900 dark:text-gray-100 rounded-lg p-2.5 focus:ring-2 focus:ring-indigo-500 outline-none"
             />
           </div>
@@ -1356,7 +1743,82 @@ onMounted(() => {
             ></textarea>
           </div>
 
-          <div class="grid grid-cols-2 gap-2.5">
+          <div
+            v-if="activeFormCategory && activeFormCategory.fields_schema?.length"
+            class="border border-indigo-100 dark:border-indigo-900/60 bg-indigo-50/30 dark:bg-indigo-950/20 rounded-xl p-3 space-y-2.5"
+          >
+            <div class="flex items-center justify-between">
+              <span class="text-xs font-bold text-indigo-900 dark:text-indigo-300">
+                Attributi {{ activeFormCategory.name }}
+              </span>
+            </div>
+
+            <div class="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+              <div
+                v-for="field in activeFormCategory.fields_schema"
+                :key="field.key"
+                :class="field.type === 'engineering' ? 'sm:col-span-2' : ''"
+              >
+                <label class="block text-[11px] font-semibold text-gray-600 dark:text-gray-400 mb-1">
+                  {{ field.label }} <span v-if="field.required">*</span>
+                </label>
+
+                <div v-if="field.type === 'engineering'" class="flex items-center gap-2">
+                  <input
+                    :value="engineeringInputs[field.key] ?? ''"
+                    @input="onEngineeringInput(field, $event.target.value)"
+                    :placeholder="field.placeholder || 'es. 10k, 4k7, 100nF, 1uF'"
+                    class="flex-1 text-xs sm:text-sm border border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-800 text-gray-900 dark:text-gray-100 rounded-lg p-2 outline-none focus:ring-2 focus:ring-indigo-500 font-mono"
+                  />
+                  <span
+                    v-if="itemForm.metadata_fields[field.key] !== undefined && itemForm.metadata_fields[field.key] !== ''"
+                    class="text-[11px] font-mono bg-indigo-100 dark:bg-indigo-900 text-indigo-800 dark:text-indigo-200 px-2 py-1.5 rounded-lg shrink-0 font-bold"
+                  >
+                    {{ formatEngineeringValue(itemForm.metadata_fields[field.key], itemForm.metadata_fields[field.unit_field || 'unit'] || '') }}
+                  </span>
+                </div>
+
+                <select
+                  v-else-if="field.type === 'select'"
+                  v-model="itemForm.metadata_fields[field.key]"
+                  class="w-full text-xs sm:text-sm border border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-800 text-gray-900 dark:text-gray-100 rounded-lg p-2 outline-none focus:ring-2 focus:ring-indigo-500"
+                >
+                  <option :value="undefined">-- Seleziona --</option>
+                  <option v-for="opt in (field.options || [])" :key="opt" :value="opt">{{ opt }}</option>
+                </select>
+
+                <label v-else-if="field.type === 'boolean'" class="flex items-center gap-2 text-xs py-1.5 cursor-pointer">
+                  <input type="checkbox" v-model="itemForm.metadata_fields[field.key]" class="rounded text-indigo-600" />
+                  <span>{{ itemForm.metadata_fields[field.key] ? 'Sì' : 'No' }}</span>
+                </label>
+
+                <input
+                  v-else-if="field.type === 'number'"
+                  v-model.number="itemForm.metadata_fields[field.key]"
+                  type="number"
+                  step="any"
+                  :placeholder="field.placeholder || ''"
+                  class="w-full text-xs sm:text-sm border border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-800 text-gray-900 dark:text-gray-100 rounded-lg p-2 outline-none focus:ring-2 focus:ring-indigo-500"
+                />
+
+                <input
+                  v-else-if="field.type === 'date'"
+                  v-model="itemForm.metadata_fields[field.key]"
+                  type="date"
+                  class="w-full text-xs sm:text-sm border border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-800 text-gray-900 dark:text-gray-100 rounded-lg p-2 outline-none focus:ring-2 focus:ring-indigo-500"
+                />
+
+                <input
+                  v-else
+                  v-model="itemForm.metadata_fields[field.key]"
+                  :placeholder="field.placeholder || ''"
+                  class="w-full text-xs sm:text-sm border border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-800 text-gray-900 dark:text-gray-100 rounded-lg p-2 outline-none focus:ring-2 focus:ring-indigo-500"
+                />
+              </div>
+            </div>
+          </div>
+
+          <div class="grid grid-cols-3 gap-2.5">
             <div>
               <label class="block text-xs font-semibold text-gray-600 dark:text-gray-400 mb-1">Store Inside</label>
               <select
@@ -1376,6 +1838,15 @@ onMounted(() => {
                 v-model.number="itemForm.quantity"
                 type="number"
                 min="0"
+                class="w-full text-xs sm:text-sm border border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-800 text-gray-900 dark:text-gray-100 rounded-lg p-2 focus:ring-2 focus:ring-indigo-500 outline-none"
+              />
+            </div>
+
+            <div>
+              <label class="block text-xs font-semibold text-gray-600 dark:text-gray-400 mb-1">Unità Stock</label>
+              <input
+                v-model="itemForm.usage_unit"
+                placeholder="pcs, g, m..."
                 class="w-full text-xs sm:text-sm border border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-800 text-gray-900 dark:text-gray-100 rounded-lg p-2 focus:ring-2 focus:ring-indigo-500 outline-none"
               />
             </div>
@@ -1401,10 +1872,10 @@ onMounted(() => {
           </div>
 
           <div class="border-t border-gray-100 dark:border-gray-800 pt-2.5">
-            <label class="block text-xs font-semibold text-gray-600 dark:text-gray-400 mb-1">Custom Attributes</label>
+            <label class="block text-xs font-semibold text-gray-600 dark:text-gray-400 mb-1">Extra Custom Attributes</label>
             <div class="flex flex-wrap gap-1 mb-2">
               <span
-                v-for="(val, key) in itemForm.metadata_fields"
+                v-for="(val, key) in extraCustomMetadataEntries"
                 :key="key"
                 class="inline-flex items-center gap-1 text-[11px] bg-gray-100 dark:bg-gray-800 text-gray-700 dark:text-gray-300 px-2 py-0.5 rounded-md"
               >

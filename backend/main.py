@@ -1,12 +1,12 @@
-from fastapi import FastAPI, Depends, HTTPException, UploadFile, File
+from fastapi import FastAPI, Depends, HTTPException, UploadFile, File, Form
 from sqlalchemy.orm import Session
 from sqlalchemy import text
-from typing import List
+from typing import List, Optional
 from fastapi.middleware.cors import CORSMiddleware
 import os
 
-import models, schemas, crud, ai, printer
-from database import engine, get_db
+import models, schemas, crud, ai, printer, category_utils
+from database import engine, get_db, SessionLocal
 
 from dotenv import load_dotenv
 load_dotenv()
@@ -14,15 +14,23 @@ load_dotenv()
 models.Base.metadata.create_all(bind=engine)
 
 with engine.connect() as conn:
-    try:
-        conn.execute(text("ALTER TABLE locations ADD COLUMN location_type VARCHAR DEFAULT 'box'"))
-        conn.commit()
-    except Exception:
-        pass
+    for stmt in [
+        "ALTER TABLE locations ADD COLUMN location_type VARCHAR DEFAULT 'box'",
+        "ALTER TABLE items ADD COLUMN category_id INTEGER REFERENCES categories(id)",
+        "ALTER TABLE items ADD COLUMN usage_unit VARCHAR DEFAULT 'pcs'",
+    ]:
+        try:
+            conn.execute(text(stmt))
+            conn.commit()
+        except Exception:
+            pass
+
+with SessionLocal() as seed_db:
+    category_utils.seed_default_categories(seed_db)
 
 app = FastAPI(
     title="HomeStack Inventory API",
-    version="1.0.0",
+    version="1.1.0",
     root_path="/api",
 )
 
@@ -38,6 +46,7 @@ app.add_middleware(
 )
 
 
+# --- Locations ---
 @app.post("/locations/", response_model=schemas.Location, tags=["Locations"])
 def create_location(location: schemas.LocationCreate, db: Session = Depends(get_db)):
     return crud.create_location(db=db, location=location)
@@ -87,17 +96,56 @@ def get_location_print_payload(location_id: int, db: Session = Depends(get_db)):
     )
 
 
+# --- Categories / Modular Templates ---
+@app.get("/categories/", response_model=List[schemas.Category], tags=["Categories"])
+def read_categories(db: Session = Depends(get_db)):
+    return crud.get_categories(db=db)
+
+@app.post("/categories/", response_model=schemas.Category, tags=["Categories"])
+def create_category(category: schemas.CategoryCreate, db: Session = Depends(get_db)):
+    return crud.create_category(db=db, category=category)
+
+@app.get("/categories/{category_id}", response_model=schemas.Category, tags=["Categories"])
+def read_category(category_id: int, db: Session = Depends(get_db)):
+    db_cat = crud.get_category(db=db, category_id=category_id)
+    if db_cat is None:
+        raise HTTPException(status_code=404, detail="Category not found")
+    return db_cat
+
+@app.put("/categories/{category_id}", response_model=schemas.Category, tags=["Categories"])
+def update_category(category_id: int, category: schemas.CategoryUpdate, db: Session = Depends(get_db)):
+    db_cat = crud.update_category(db=db, category_id=category_id, category=category)
+    if db_cat is None:
+        raise HTTPException(status_code=404, detail="Category not found")
+    return db_cat
+
+@app.post("/categories/{category_id}/duplicate", response_model=schemas.Category, tags=["Categories"])
+def duplicate_category(category_id: int, db: Session = Depends(get_db)):
+    db_cat = crud.duplicate_category(db=db, category_id=category_id)
+    if db_cat is None:
+        raise HTTPException(status_code=404, detail="Category not found")
+    return db_cat
+
+@app.delete("/categories/{category_id}", tags=["Categories"])
+def delete_category(category_id: int, db: Session = Depends(get_db)):
+    db_cat = crud.delete_category(db=db, category_id=category_id)
+    if db_cat is None:
+        raise HTTPException(status_code=404, detail="Category not found")
+    return {"message": "Category deleted successfully"}
+
+
+# --- Items & Usage Tracking ---
 @app.post("/items/", response_model=schemas.Item, tags=["Items"])
 def create_item(item: schemas.ItemCreate, db: Session = Depends(get_db)):
     return crud.create_item(db=db, item=item)
 
 @app.get("/items/", response_model=List[schemas.Item], tags=["Items"])
-def read_items(skip: int = 0, limit: int = 500, db: Session = Depends(get_db)):
-    return crud.get_items(db, skip=skip, limit=limit)
+def read_items(skip: int = 0, limit: int = 500, category_id: Optional[int] = None, db: Session = Depends(get_db)):
+    return crud.get_items(db, skip=skip, limit=limit, category_id=category_id)
 
 @app.get("/items/search/", response_model=List[schemas.Item], tags=["Items"])
-def search_items(q: str, db: Session = Depends(get_db)):
-    return crud.search_items(db=db, query=q)
+def search_items(q: str, category_id: Optional[int] = None, db: Session = Depends(get_db)):
+    return crud.search_items(db=db, query=q, category_id=category_id)
 
 @app.put("/items/{item_id}", response_model=schemas.Item, tags=["Items"])
 def update_item(item_id: int, item: schemas.ItemUpdate, db: Session = Depends(get_db)):
@@ -113,23 +161,42 @@ def delete_item(item_id: int, db: Session = Depends(get_db)):
         raise HTTPException(status_code=404, detail="Item not found")
     return {"message": "Item deleted successfully"}
 
+@app.post("/items/{item_id}/usage/", response_model=schemas.ItemUsageResponse, tags=["Items"])
+def record_item_usage(item_id: int, usage: schemas.ItemUsageCreate, db: Session = Depends(get_db)):
+    result = crud.record_item_usage(db=db, item_id=item_id, usage=usage)
+    if result is None:
+        raise HTTPException(status_code=404, detail="Item not found")
+    return result
+
+@app.get("/items/{item_id}/usage/", response_model=List[schemas.ItemUsageLog], tags=["Items"])
+def get_item_usage(item_id: int, limit: int = 50, db: Session = Depends(get_db)):
+    db_item = crud.get_item(db=db, item_id=item_id)
+    if db_item is None:
+        raise HTTPException(status_code=404, detail="Item not found")
+    return crud.get_item_usage_logs(db=db, item_id=item_id, limit=limit)
+
 @app.get("/items/{item_id}/print-payload/", tags=["Hardware"])
 def get_item_print_payload(item_id: int, db: Session = Depends(get_db)):
     db_item = crud.get_item(db=db, item_id=item_id)
     if db_item is None:
         raise HTTPException(status_code=404, detail="Item not found")
 
+    category = crud.get_category(db, db_item.category_id) if db_item.category_id else None
+    title, subtitle, extra_line = category_utils.render_label_fields(db_item, category)
+
     qr_data = db_item.qr_code or f"ITM-{db_item.id}"
     return printer.get_print_payload(
         db=db,
         entity_id=db_item.id,
-        entity_name=db_item.name,
+        entity_name=title,
         qr_data=qr_data,
-        subtitle=f"Qty: {db_item.quantity}",
+        subtitle=subtitle,
+        extra_line=extra_line,
         prefix="item"
     )
 
 
+# --- QR Scan ---
 @app.get("/scan/{qr_code}", tags=["Search"])
 def scan_lookup(qr_code: str, db: Session = Depends(get_db)):
     item = crud.get_item_by_qr(db, qr_code)
@@ -144,8 +211,13 @@ def scan_lookup(qr_code: str, db: Session = Depends(get_db)):
     raise HTTPException(status_code=404, detail="Nothing found for this QR token")
 
 
+# --- AI ---
 @app.post("/ai/analyze-image/", tags=["AI"])
-async def analyze_item_image(file: UploadFile = File(...), db: Session = Depends(get_db)):
+async def analyze_item_image(
+    file: UploadFile = File(...),
+    category_id: Optional[int] = Form(None),
+    db: Session = Depends(get_db)
+):
     try:
         image_bytes = await file.read()
         mime_type = file.content_type
@@ -156,12 +228,14 @@ async def analyze_item_image(file: UploadFile = File(...), db: Session = Depends
         return ai.analyze_image_with_gemini(
             db=db,
             image_bytes=image_bytes,
-            mime_type=mime_type
+            mime_type=mime_type,
+            category_id=category_id
         )
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"AI Error: {str(e)}")
 
 
+# --- Settings ---
 @app.get("/settings/", response_model=schemas.SettingsResponse, tags=["Settings"])
 def get_settings(db: Session = Depends(get_db)):
     api_key = crud.get_setting_value(db, "gemini_api_key") or os.getenv("GEMINI_API_KEY", "")
@@ -169,16 +243,16 @@ def get_settings(db: Session = Depends(get_db)):
 
     print_enabled_str = crud.get_setting_value(db, "print_enabled", "true")
     print_enabled = print_enabled_str.lower() == "true"
-    
+
     printer_transport = crud.get_setting_value(db, "printer_transport", "ble")
     printer_language = crud.get_setting_value(db, "printer_language", "fichero")
-    
+
     label_width_str = crud.get_setting_value(db, "label_width", "40")
     label_width = int(label_width_str) if label_width_str.isdigit() else 40
-    
+
     label_height_str = crud.get_setting_value(db, "label_height", "15")
     label_height = int(label_height_str) if label_height_str.isdigit() else 15
-    
+
     printer_ip = crud.get_setting_value(db, "printer_ip", "")
     printer_ble_name_prefix = crud.get_setting_value(db, "printer_ble_name_prefix", "FICHERO,D11")
 
